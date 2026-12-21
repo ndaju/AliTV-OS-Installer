@@ -1,0 +1,19 @@
+# Build outputs
+target/
+src-tauri/target/
+dist/
+node_modules/
+
+# Large ISO / disk images (never commit!)
+*.iso
+*.img
+*.vhd
+*.vhdx
+*.part
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
