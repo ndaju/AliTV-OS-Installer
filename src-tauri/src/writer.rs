@@ -232,10 +232,107 @@ async fn run_dry_run(
     })
 }
 
+/// Validates that the target disk is large enough to hold the raw ISO image.
+pub fn validate_raw_dd_capacity(iso_size: u64, disk_size: u64) -> Result<(), String> {
+    if iso_size > disk_size {
+        return Err(format!(
+            "Hedef disk Raw DD yazımı için çok küçük (ISO: {}, Disk: {}).",
+            format_bytes(iso_size),
+            format_bytes(disk_size)
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the hardened PowerShell script that prepares a validated USB disk for UEFI FAT32.
+/// Handles uninitialized (`RAW`) disks without calling `Clear-Disk` (fixes StorageWMI 41000),
+/// falls back to `diskpart` on stubborn/corrupted hybrid USB enclosures, and polls until the
+/// FAT32 partition is mounted with a verified drive letter.
+pub fn build_uefi_prep_script(disk_number: u32, use_8gb: bool) -> String {
+    let partition_cmd = if use_8gb {
+        format!(
+            "$part = New-Partition -DiskNumber {} -Size 8GB -AssignDriveLetter",
+            disk_number
+        )
+    } else {
+        format!(
+            "$part = New-Partition -DiskNumber {} -UseMaximumSize -AssignDriveLetter",
+            disk_number
+        )
+    };
+
+    format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$svc = Get-Service -Name vds -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -ne 'Running') {{
+    Start-Service -Name vds -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+}}
+$d = Get-Disk -Number {num}
+if ($d.IsOffline) {{
+    Set-Disk -Number {num} -IsOffline $false -ErrorAction SilentlyContinue
+}}
+if ($d.IsReadOnly) {{
+    Set-Disk -Number {num} -IsReadOnly $false -ErrorAction SilentlyContinue
+}}
+try {{
+    if ($d.PartitionStyle -ne 'RAW') {{
+        Clear-Disk -Number {num} -RemoveData -RemoveOEM -Confirm:$false
+        Start-Sleep -Seconds 2
+        Update-HostStorageCache -ErrorAction SilentlyContinue
+    }}
+    $d = Get-Disk -Number {num}
+    if ($d.PartitionStyle -eq 'RAW') {{
+        Initialize-Disk -Number {num} -PartitionStyle GPT
+        Start-Sleep -Seconds 2
+    }}
+}} catch {{
+    $dp = @(
+        "select disk {num}",
+        "online disk noerr",
+        "attributes disk clear readonly noerr",
+        "clean",
+        "convert gpt"
+    ) -join "`r`n"
+    $dpOut = $dp | diskpart.exe 2>&1
+    if ($LASTEXITCODE -ne 0) {{
+        throw "Disk hazırlama (Clear-Disk / diskpart) başarısız: $($_.Exception.Message) | $dpOut"
+    }}
+    Start-Sleep -Seconds 2
+    Update-HostStorageCache -ErrorAction SilentlyContinue
+}}
+{part_cmd}
+Start-Sleep -Seconds 2
+Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel 'ALITV21' -Confirm:$false | Out-Null
+$dl = $null
+for ($i = 0; $i -lt 20; $i++) {{
+    Start-Sleep -Seconds 1
+    $p = Get-Partition -DiskNumber {num} -PartitionNumber $part.PartitionNumber -ErrorAction SilentlyContinue
+    if ($p -and $p.DriveLetter -and [int]$p.DriveLetter -ne 0) {{
+        $cand = [string]$p.DriveLetter
+        $vol = Get-Volume -DriveLetter $cand -ErrorAction SilentlyContinue
+        if ($vol -and $vol.FileSystem -eq 'FAT32' -and (Test-Path "$($cand):\")) {{
+            $dl = $cand
+            break
+        }}
+    }} else {{
+        Add-PartitionAccessPath -DiskNumber {num} -PartitionNumber $part.PartitionNumber -AssignDriveLetter -ErrorAction SilentlyContinue | Out-Null
+    }}
+}}
+if (-not $dl) {{ throw 'FAT32 bölümü (ALITV21) hazırlandı ancak sürücü harfi doğrulanamadı.' }}
+Write-Output $dl
+"#,
+        num = disk_number,
+        part_cmd = partition_cmd
+    )
+}
+
 /// UEFI FAT32 Mode (Recommended for both USB flash drives and external USB HDDs/SSDs):
 /// 1. Starts VDS if needed
-/// 2. Clears target USB disk, initializes GPT, creates 8 GB (or max if <= 8.5 GB) FAT32 partition labeled `ALITV21`
-/// 3. Mounts ISO, copies `/AliTV` and `/EFI` with live progress & source SHA-256 capture
+/// 2. Safely cleans non-RAW target USB disk (with diskpart fallback), initializes GPT, creates 8 GB (or max if <= 9 GB) FAT32 partition labeled `ALITV21`
+/// 3. Mounts ISO (dismounting stale mount first & polling drive letter), copies `/AliTV` and `/EFI` with live progress & source SHA-256 capture
 /// 4. Flushes volume cache (`Write-VolumeCache`)
 /// 5. Verifies SHA-256 of every copied payload file on target!
 fn write_uefi_fat32(
@@ -263,17 +360,6 @@ fn write_uefi_fat32(
     emit_log(app, "info", "VDS servisi başlatılıyor ve disk hazırlanıyor...");
 
     let use_8gb = disk.size_bytes > (9 * 1024 * 1024 * 1024);
-    let partition_cmd = if use_8gb {
-        format!(
-            "$part = New-Partition -DiskNumber {} -Size 8GB -AssignDriveLetter",
-            disk.disk_number
-        )
-    } else {
-        format!(
-            "$part = New-Partition -DiskNumber {} -UseMaximumSize -AssignDriveLetter",
-            disk.disk_number
-        )
-    };
 
     emit_progress(
         app,
@@ -293,27 +379,7 @@ fn write_uefi_fat32(
         },
     );
 
-    let prep_script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-$svc = Get-Service -Name vds -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -ne 'Running') {{
-    Start-Service -Name vds
-    Start-Sleep -Seconds 1
-}}
-Set-Disk -Number {num} -IsOffline $false -ErrorAction SilentlyContinue
-Set-Disk -Number {num} -IsReadOnly $false -ErrorAction SilentlyContinue
-Clear-Disk -Number {num} -RemoveData -RemoveOEM -Confirm:$false
-Initialize-Disk -Number {num} -PartitionStyle GPT
-{part_cmd}
-Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel 'ALITV21' -Confirm:$false | Out-Null
-$part = Get-Partition -DiskNumber {num} | Where-Object {{ $_.DriveLetter -and [int]$_.DriveLetter -ne 0 }} | Select-Object -First 1
-if (-not $part) {{ throw 'FAT32 bölümü için sürücü harfi atanamadı.' }}
-Write-Output $part.DriveLetter
-"#,
-        num = disk.disk_number,
-        part_cmd = partition_cmd
-    );
+    let prep_script = build_uefi_prep_script(disk.disk_number, use_8gb);
 
     let target_letter = run_powershell(&prep_script)?
         .trim()
@@ -349,11 +415,24 @@ Write-Output $part.DriveLetter
     let mount_script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Dismount-DiskImage -ImagePath '{iso}' -ErrorAction SilentlyContinue | Out-Null
+Start-Sleep -Milliseconds 300
 $img = Mount-DiskImage -ImagePath '{iso}' -PassThru
-Start-Sleep -Milliseconds 600
-$vol = $img | Get-Volume | Where-Object {{ $_.DriveLetter }} | Select-Object -First 1
-if (-not $vol) {{ throw 'ISO bağlandı ancak sürücü harfi alınamadı.' }}
-Write-Output $vol.DriveLetter
+$dl = $null
+for ($i = 0; $i -lt 30; $i++) {{
+    Start-Sleep -Milliseconds 500
+    $vol = $img | Get-Volume -ErrorAction SilentlyContinue | Where-Object {{ $_.DriveLetter }} | Select-Object -First 1
+    if ($vol -and $vol.DriveLetter) {{
+        $cand = [string]$vol.DriveLetter
+        if (Test-Path "$($cand):\") {{
+            $dl = $cand
+            break
+        }}
+    }}
+}}
+if (-not $dl) {{ throw 'ISO bağlandı ancak sürücü harfi alınamadı.' }}
+Write-Output $dl
 "#,
         iso = iso_escaped
     );
@@ -634,11 +713,13 @@ fn write_raw_dd(
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FlushFileBuffers, SetFilePointerEx, WriteFile, FILE_ATTRIBUTE_NORMAL,
+        FILE_BEGIN, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME};
     use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    validate_raw_dd_capacity(iso_size, disk.size_bytes)?;
 
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -668,6 +749,29 @@ fn write_raw_dd(
             dry_run: false,
         },
     );
+
+    // Prepare disk & clear existing partition table BEFORE opening volume locks
+    let prep_dd_script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$svc = Get-Service -Name vds -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -ne 'Running') {{
+    Start-Service -Name vds -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+}}
+$d = Get-Disk -Number {num}
+if ($d) {{
+    if ($d.IsOffline) {{ Set-Disk -Number {num} -IsOffline $false -ErrorAction SilentlyContinue }}
+    if ($d.IsReadOnly) {{ Set-Disk -Number {num} -IsReadOnly $false -ErrorAction SilentlyContinue }}
+    if ($d.PartitionStyle -ne 'RAW') {{
+        Clear-Disk -Number {num} -RemoveData -RemoveOEM -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+    }}
+}}
+"#,
+        num = disk.disk_number
+    );
+    let _ = run_powershell(&prep_dd_script);
 
     // Lock & dismount every volume on the target disk
     let mut locked_volumes: Vec<OwnedHandle> = Vec::new();
@@ -717,13 +821,6 @@ fn write_raw_dd(
             locked_volumes.push(OwnedHandle(h));
         }
     }
-
-    // Clear existing partition table so Windows won't interfere with raw writes
-    let clear_script = format!(
-        "Clear-Disk -Number {} -RemoveData -RemoveOEM -Confirm:$false -ErrorAction SilentlyContinue",
-        disk.disk_number
-    );
-    let _ = run_powershell(&clear_script);
 
     let drive_path = format!(r"\\.\PhysicalDrive{}", disk.disk_number);
     emit_log(app, "info", format!("Ham disk aygıtı açılıyor: {}", drive_path));
@@ -780,20 +877,35 @@ fn write_raw_dd(
         };
 
         let mut written_now: u32 = 0;
-        let ok = unsafe {
-            WriteFile(
-                drive.0,
-                buf.as_ptr(),
-                write_len as u32,
-                &mut written_now,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 || written_now != write_len as u32 {
+        let mut attempt = 0u32;
+        loop {
+            written_now = 0;
+            let ok = unsafe {
+                WriteFile(
+                    drive.0,
+                    buf.as_ptr(),
+                    write_len as u32,
+                    &mut written_now,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 && written_now == write_len as u32 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            let code = err.raw_os_error().unwrap_or(0);
+            if (code == 5 || code == 21) && attempt < 3 {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(500));
+                unsafe {
+                    SetFilePointerEx(drive.0, total_written as i64, std::ptr::null_mut(), FILE_BEGIN);
+                }
+                continue;
+            }
             return Err(format!(
                 "Raw DD yazma hatası ({} konumunda): {}",
                 format_bytes(total_written),
-                std::io::Error::last_os_error()
+                err
             ));
         }
 
@@ -950,5 +1062,27 @@ mod tests {
             serde_json::to_string(&WriteMode::RawDd).unwrap(),
             "\"raw_dd\""
         );
+    }
+
+    #[test]
+    fn test_prep_script_handles_raw_disk_and_diskpart_fallback() {
+        let s8 = build_uefi_prep_script(1, true);
+        assert!(s8.contains("PartitionStyle -ne 'RAW'"));
+        assert!(s8.contains("diskpart.exe"));
+        assert!(s8.contains("Test-Path"));
+        assert!(s8.contains("ALITV21"));
+        assert!(s8.contains("-Size 8GB"));
+
+        let s_max = build_uefi_prep_script(2, false);
+        assert!(s_max.contains("-UseMaximumSize"));
+        assert!(s_max.contains("select disk 2"));
+    }
+
+    #[test]
+    fn test_raw_dd_size_validation() {
+        assert!(validate_raw_dd_capacity(2_000, 4_000).is_ok());
+        assert!(validate_raw_dd_capacity(4_000, 4_000).is_ok());
+        let err = validate_raw_dd_capacity(5_000, 4_000).unwrap_err();
+        assert!(err.contains("küçük"));
     }
 }

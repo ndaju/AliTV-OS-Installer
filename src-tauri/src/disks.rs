@@ -48,16 +48,54 @@ struct RawPsDisk {
     is_offline: Option<bool>,
 }
 
-/// Runs a PowerShell command cleanly with hidden window on Windows.
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand`.
+pub fn encode_powershell_utf16le(script: &str) -> String {
+    let utf16_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    base64_encode(&utf16_bytes)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Runs a PowerShell command cleanly with hidden window and UTF-8 output on Windows.
 pub fn run_powershell(script: &str) -> Result<String, String> {
+    let wrapped = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n{}",
+        script
+    );
+    let encoded = encode_powershell_utf16le(&wrapped);
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
-        "-Command",
-        script,
+        "-EncodedCommand",
+        &encoded,
     ]);
 
     #[cfg(windows)]
@@ -444,5 +482,14 @@ mod tests {
     fn test_validate_target_disk_immediately_blocks_zero() {
         let err = validate_target_disk(0).unwrap_err();
         assert!(err.contains("Disk 0"));
+    }
+
+    #[test]
+    fn test_base64_utf16le_encoding() {
+        // "abc" in UTF-16LE is 61 00 62 00 63 00 -> "YQBiAGMA"
+        assert_eq!(encode_powershell_utf16le("abc"), "YQBiAGMA");
+        // "a" in UTF-16LE is 61 00 -> "YQA="
+        assert_eq!(encode_powershell_utf16le("a"), "YQA=");
+        assert_eq!(encode_powershell_utf16le(""), "");
     }
 }

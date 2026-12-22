@@ -369,15 +369,16 @@ function renderInstallTab(): string {
 
       <div class="progress-box">
         <div class="progress-header">
-          <span class="progress-step">${escapeHtml(state.progressStage)}</span>
+          <span class="progress-step" id="progress-step-text">${escapeHtml(state.progressStage)}</span>
           <div class="progress-metrics">
-            <span><strong>${Math.round(state.progressPercent)}%</strong></span>
-            <span>${speedText}</span>
-            <span>Kalan: ${formatEta(state.progressEtaSeconds)}</span>
+            <span><strong id="progress-pct-text">${Math.round(state.progressPercent)}%</strong></span>
+            <span id="progress-speed-text">${speedText}</span>
+            <span id="progress-eta-text">Kalan: ${formatEta(state.progressEtaSeconds)}</span>
           </div>
         </div>
         <div class="progress-track">
           <div
+            id="progress-fill-bar"
             class="progress-fill ${state.isBusy ? "running" : ""}"
             style="width: ${Math.max(0, Math.min(100, state.progressPercent))}%"
           ></div>
@@ -387,7 +388,7 @@ function renderInstallTab(): string {
       <div class="log-section">
         <button type="button" class="log-toggle-btn" id="btn-toggle-logs">
           <span style="display:inline-flex;align-items:center;gap:8px;">
-            ${icons.terminal} Canlı İşlem Günlüğü (${state.logs.length} satır)
+            ${icons.terminal} <span id="log-count-label">Canlı İşlem Günlüğü (${state.logs.length} satır)</span>
           </span>
           <span style="transform:rotate(${state.logsExpanded ? "180deg" : "0deg"});transition:transform 0.2s ease;">
             ${icons.chevronDown}
@@ -404,8 +405,8 @@ function renderGuideTab(): string {
     {
       num: 1,
       title: "En güncel AliTV ISO kalıbını seç veya indir",
-      desc: "Kurulum sekmesinde yerel AliTV-2.1.8-x86_64-UEFI.iso dosyası otomatik olarak bulunur. Dilerseniz GitHub'dan en güncel sürümü tek tıkla indirebilir ve SHA-256 bütünlüğünü doğrulayabilirsiniz.",
-      chips: ["AliTV-2.1.8-x86_64-UEFI.iso", "SHA-256 Doğrulama"],
+      desc: "Kurulum sekmesinde yerel AliTV-2.1.11-x86_64-UEFI.iso dosyası otomatik olarak bulunur. Dilerseniz GitHub'dan en güncel sürümü tek tıkla indirebilir ve SHA-256 bütünlüğünü doğrulayabilirsiniz.",
+      chips: ["AliTV-2.1.11-x86_64-UEFI.iso", "SHA-256 Doğrulama"],
     },
     {
       num: 2,
@@ -422,8 +423,8 @@ function renderGuideTab(): string {
     {
       num: 4,
       title: "Kurulum konsolunda install komutunu çalıştır",
-      desc: "AliTV kurulum konsolu açıldığında install yazıp Enter'a basın. Mevcut Windows/Linux işletim sisteminizin yanına kurmak için alongside, tüm hedef diski temizleyip kurmak için wipe seçeneğini seçin.",
-      chips: ["install", "alongside (mevcut OS yanına)", "wipe (tüm diske)"],
+      desc: "AliTV kurulum konsolu açıldığında install yazıp Enter'a basın. Mevcut AliTV kurulumunu data.img verilerini koruyarak güncellemek için update, mevcut işletim sisteminizin yanına kurmak için alongside, tüm diski temizleyip kurmak için wipe seçeneğini seçin.",
+      chips: ["install", "update (data.img korur)", "alongside (mevcut OS yanına)", "wipe (tüm diske)"],
     },
     {
       num: 5,
@@ -783,6 +784,16 @@ function bindEvents(): void {
     }
   });
 
+  document.getElementById("confirm-erase-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && state.confirmInput === "ERASE") {
+      ev.preventDefault();
+      state.confirmModalOpen = false;
+      state.confirmInput = "";
+      render();
+      void executeInstall("ERASE");
+    }
+  });
+
   document.getElementById("btn-modal-confirm")?.addEventListener("click", () => {
     if (state.confirmInput !== "ERASE") return;
     state.confirmModalOpen = false;
@@ -931,11 +942,16 @@ async function executeInstall(confirmToken: string): Promise<void> {
     state.progressStage = res.message || "Kurulum medyası başarıyla hazırlandı!";
     appendLog(res.success ? "success" : "error", state.progressStage);
   } catch (err) {
+    const errMsg = String(err);
     state.progressStage = "İşlem hata nedeniyle durduruldu.";
-    appendLog("error", `Yazdırma hatası: ${String(err)}`);
+    const lastLog = state.logs.length > 0 ? state.logs[state.logs.length - 1] : null;
+    if (!lastLog || !lastLog.message.includes(errMsg)) {
+      appendLog("error", `Yazdırma hatası: ${errMsg}`);
+    }
   } finally {
     state.isBusy = false;
     render();
+    void refreshDisks();
   }
 }
 
@@ -954,7 +970,24 @@ async function bootstrap(): Promise<void> {
       state.progressPercent = progress.percent;
       state.progressSpeedMbps = progress.speedMbPerSec > 0 ? progress.speedMbPerSec : null;
       state.progressEtaSeconds = progress.etaSeconds ?? null;
-      render();
+      const stepEl = document.getElementById("progress-step-text");
+      const pctEl = document.getElementById("progress-pct-text");
+      const speedEl = document.getElementById("progress-speed-text");
+      const etaEl = document.getElementById("progress-eta-text");
+      const fillEl = document.getElementById("progress-fill-bar");
+      if (stepEl && pctEl && speedEl && etaEl && fillEl) {
+        stepEl.textContent = state.progressStage;
+        pctEl.textContent = `${Math.round(state.progressPercent)}%`;
+        speedEl.textContent =
+          state.progressSpeedMbps && state.progressSpeedMbps > 0
+            ? `${state.progressSpeedMbps.toFixed(1)} MB/sn`
+            : "—";
+        etaEl.textContent = `Kalan: ${formatEta(state.progressEtaSeconds)}`;
+        fillEl.style.width = `${Math.max(0, Math.min(100, state.progressPercent))}%`;
+        fillEl.classList.toggle("running", state.isBusy);
+      } else {
+        render();
+      }
     },
     (log) => {
       const level =
@@ -962,9 +995,27 @@ async function bootstrap(): Promise<void> {
           ? log.level
           : "info";
       appendLog(level, log.message, log.timestamp);
-      render();
+      const countEl = document.getElementById("log-count-label");
+      if (countEl) {
+        countEl.textContent = `Canlı İşlem Günlüğü (${state.logs.length} satır)`;
+      }
       const logEl = document.getElementById("log-console");
-      if (logEl) logEl.scrollTop = logEl.scrollHeight;
+      if (logEl) {
+        if (state.logs.length === 1) {
+          logEl.innerHTML = "";
+        }
+        const entry = state.logs[state.logs.length - 1];
+        const line = document.createElement("div");
+        line.className = `log-line ${entry.level}`;
+        line.innerHTML = `<span class="log-time">[${escapeHtml(entry.time)}]</span><span>${escapeHtml(entry.message)}</span>`;
+        logEl.appendChild(line);
+        while (logEl.children.length > 250 && logEl.firstChild) {
+          logEl.removeChild(logEl.firstChild);
+        }
+        logEl.scrollTop = logEl.scrollHeight;
+      } else if (!state.isBusy) {
+        render();
+      }
     }
   );
 
