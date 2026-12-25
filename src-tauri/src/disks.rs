@@ -81,6 +81,78 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Strips PowerShell CLIXML framing and decodes `_x000D__x000A_` / basic XML entities into clean text.
+pub fn clean_powershell_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains("#< CLIXML") && !trimmed.contains("<Objs") {
+        return trimmed.to_string();
+    }
+
+    let without_header = trimmed.replace("#< CLIXML", "");
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = without_header.as_str();
+
+    while let Some(open_idx) = rest.find("<S ") {
+        let after_open = &rest[open_idx + 3..];
+        let Some(gt_idx) = after_open.find('>') else {
+            break;
+        };
+        let is_error = after_open[..gt_idx].contains("S=\"Error\"");
+        let content_start = &after_open[gt_idx + 1..];
+        let Some(close_idx) = content_start.find("</S>") else {
+            break;
+        };
+        if is_error {
+            let chunk = &content_start[..close_idx];
+            parts.push(chunk.to_string());
+        }
+        rest = &content_start[close_idx + 4..];
+    }
+
+    let joined = if !parts.is_empty() {
+        parts.join("")
+    } else {
+        // Fallback: strip any XML tags if no <S S="Error"> elements matched
+        let mut stripped = String::with_capacity(without_header.len());
+        let mut in_tag = false;
+        for ch in without_header.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => stripped.push(ch),
+                _ => {}
+            }
+        }
+        stripped
+    };
+
+    let decoded = joined
+        .replace("_x000D__x000A_", "\n")
+        .replace("_x000A_", "\n")
+        .replace("_x000D_", "\n")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+
+    let mut clean_lines: Vec<&str> = Vec::new();
+    let mut prev_blank = false;
+    for line in decoded.lines() {
+        let l = line.trim_end();
+        if l.trim().is_empty() {
+            if !prev_blank && !clean_lines.is_empty() {
+                clean_lines.push("");
+                prev_blank = true;
+            }
+        } else {
+            clean_lines.push(l);
+            prev_blank = false;
+        }
+    }
+    clean_lines.join("\n").trim().to_string()
+}
+
 /// Runs a PowerShell command cleanly with hidden window and UTF-8 output on Windows.
 pub fn run_powershell(script: &str) -> Result<String, String> {
     let wrapped = format!(
@@ -94,6 +166,8 @@ pub fn run_powershell(script: &str) -> Result<String, String> {
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
+        "-OutputFormat",
+        "Text",
         "-EncodedCommand",
         &encoded,
     ]);
@@ -111,7 +185,8 @@ pub fn run_powershell(script: &str) -> Result<String, String> {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
     if !output.status.success() {
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let detail_raw = if !stderr.is_empty() { stderr } else { stdout };
+        let detail = clean_powershell_error(&detail_raw);
         return Err(format!("PowerShell komutu başarısız: {}", detail));
     }
 
@@ -491,5 +566,16 @@ mod tests {
         // "a" in UTF-16LE is 61 00 -> "YQA="
         assert_eq!(encode_powershell_utf16le("a"), "YQA=");
         assert_eq!(encode_powershell_utf16le(""), "");
+    }
+
+    #[test]
+    fn test_clean_powershell_error_strips_clixml() {
+        let raw = r#"#< CLIXML <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">New-Partition : The disk has not been initialized._x000D__x000A_</S><S S="Error">FullyQualifiedErrorId : StorageWMI 41000 &amp; &quot;raw&quot;_x000D__x000A_</S></Objs>"#;
+        let cleaned = clean_powershell_error(raw);
+        assert!(!cleaned.contains("CLIXML"));
+        assert!(!cleaned.contains("_x000D_"));
+        assert!(cleaned.contains("New-Partition : The disk has not been initialized."));
+        assert!(cleaned.contains("StorageWMI 41000 & \"raw\""));
+        assert_eq!(clean_powershell_error("plain error"), "plain error");
     }
 }

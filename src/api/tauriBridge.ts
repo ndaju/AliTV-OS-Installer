@@ -17,12 +17,12 @@ export function isTauriRuntime(): boolean {
 }
 
 const DEMO_ISO: IsoInfo = {
-  path: "C:\\Users\\Bilgisayarım\\Desktop\\alitv 2.1\\AliTV-ISO\\AliTV-2.1.11-x86_64-UEFI.iso",
-  filename: "AliTV-2.1.11-x86_64-UEFI.iso",
-  version: "2.1.11",
-  sizeBytes: 2_228_637_696,
+  path: "C:\\Users\\Bilgisayarım\\Desktop\\alitv 2.1\\AliTV-ISO\\AliTV-2.1.14-x86_64-UEFI.iso",
+  filename: "AliTV-2.1.14-x86_64-UEFI.iso",
+  version: "2.1.14",
+  sizeBytes: 2_228_625_408,
   sizeHuman: "2.08 GB",
-  expectedSha256: "e8f4c19a7b2d4018f5c93a61e208b7d4c319f8a2e641d9c0b572a183f4e0c9d1",
+  expectedSha256: "1ec61b80b27c6a37fb69770f83f16de366ba8bc3240a26e1685f833787ae3c6e",
   source: "local",
 };
 
@@ -142,15 +142,15 @@ export async function fetchLatestRelease(repo?: string): Promise<ReleaseIsoInfo>
     return {
       available: true,
       repo: repo ?? "ndaju/AliTV-OS-Installer",
-      tagName: "v2.1.11",
-      releaseName: "AliTV 2.1.11 UEFI",
+      tagName: "v2.1.14",
+      releaseName: "AliTV 2.1.14 UEFI",
       assetName: DEMO_ISO.filename,
       downloadUrl: "https://github.com/ndaju/AliTV-OS-Installer/releases/latest",
       sizeBytes: DEMO_ISO.sizeBytes,
       sizeHuman: DEMO_ISO.sizeHuman,
       expectedSha256: DEMO_ISO.expectedSha256,
       htmlUrl: "https://github.com/ndaju/AliTV-OS-Installer/releases",
-      message: "En güncel AliTV 2.1.11 sürümü bulundu.",
+      message: "En güncel AliTV 2.1.14 sürümü bulundu.",
     };
   }
   return invoke<ReleaseIsoInfo>("fetch_latest_release", { repo: repo ?? null });
@@ -177,7 +177,7 @@ export async function downloadLatestIso(params: {
       });
       await new Promise((r) => setTimeout(r, 180));
     }
-    emitDemoLog("success", "AliTV-2.1.11-x86_64-UEFI.iso indirildi ve SHA-256 doğrulandı.");
+    emitDemoLog("success", "AliTV-2.1.14-x86_64-UEFI.iso indirildi ve SHA-256 doğrulandı.");
     return { ...DEMO_ISO, source: "downloaded" };
   }
   return invoke<IsoInfo>("download_latest_iso", {

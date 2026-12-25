@@ -246,18 +246,26 @@ pub fn validate_raw_dd_capacity(iso_size: u64, disk_size: u64) -> Result<(), Str
 
 /// Builds the hardened PowerShell script that prepares a validated USB disk for UEFI FAT32.
 /// Handles uninitialized (`RAW`) disks without calling `Clear-Disk` (fixes StorageWMI 41000),
-/// falls back to `diskpart` on stubborn/corrupted hybrid USB enclosures, and polls until the
+/// polls StorageWMI until `PartitionStyle` transitions to `RAW` and then `GPT` before calling
+/// `New-Partition`, falls back to full native `diskpart.exe /s` (clean + convert gpt + create
+/// partition + format fat32 + assign) on stubborn/corrupted USB enclosures, and polls until the
 /// FAT32 partition is mounted with a verified drive letter.
 pub fn build_uefi_prep_script(disk_number: u32, use_8gb: bool) -> String {
-    let partition_cmd = if use_8gb {
-        format!(
-            "$part = New-Partition -DiskNumber {} -Size 8GB -AssignDriveLetter",
-            disk_number
+    let (partition_cmd, diskpart_create) = if use_8gb {
+        (
+            format!(
+                "$part = New-Partition -DiskNumber {} -Size 8GB -AssignDriveLetter",
+                disk_number
+            ),
+            "create partition primary size=8192",
         )
     } else {
-        format!(
-            "$part = New-Partition -DiskNumber {} -UseMaximumSize -AssignDriveLetter",
-            disk_number
+        (
+            format!(
+                "$part = New-Partition -DiskNumber {} -UseMaximumSize -AssignDriveLetter",
+                disk_number
+            ),
+            "create partition primary",
         )
     };
 
@@ -280,52 +288,109 @@ if ($d.IsReadOnly) {{
 try {{
     if ($d.PartitionStyle -ne 'RAW') {{
         Clear-Disk -Number {num} -RemoveData -RemoveOEM -Confirm:$false
-        Start-Sleep -Seconds 2
-        Update-HostStorageCache -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 8; $i++) {{
+            Start-Sleep -Seconds 1
+            Update-HostStorageCache -ErrorAction SilentlyContinue
+            $d = Get-Disk -Number {num}
+            if ($d.PartitionStyle -eq 'RAW') {{ break }}
+        }}
     }}
     $d = Get-Disk -Number {num}
     if ($d.PartitionStyle -eq 'RAW') {{
         Initialize-Disk -Number {num} -PartitionStyle GPT
-        Start-Sleep -Seconds 2
     }}
+    $gptReady = $false
+    for ($i = 0; $i -lt 10; $i++) {{
+        $d = Get-Disk -Number {num}
+        if ($d.PartitionStyle -eq 'GPT') {{
+            $gptReady = $true
+            break
+        }}
+        Start-Sleep -Seconds 1
+        Update-HostStorageCache -ErrorAction SilentlyContinue
+    }}
+    if (-not $gptReady) {{
+        throw "Disk {num} GPT durumuna geçemedi (PartitionStyle=$($d.PartitionStyle))."
+    }}
+    {part_cmd}
+    Start-Sleep -Seconds 2
+    Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel 'ALITV21' -Confirm:$false | Out-Null
 }} catch {{
-    $dp = @(
+    $psErr = $_.Exception.Message
+    $dpFile = Join-Path $env:TEMP "alitv_dp_{num}_$PID.txt"
+    $dpLines = @(
         "select disk {num}",
         "online disk noerr",
         "attributes disk clear readonly noerr",
         "clean",
-        "convert gpt"
-    ) -join "`r`n"
-    $dpOut = $dp | diskpart.exe 2>&1
-    if ($LASTEXITCODE -ne 0) {{
-        throw "Disk hazırlama (Clear-Disk / diskpart) başarısız: $($_.Exception.Message) | $dpOut"
+        "convert gpt",
+        "{dp_create}",
+        "format fs=fat32 quick label=ALITV21",
+        "assign"
+    )
+    try {{
+        [System.IO.File]::WriteAllLines($dpFile, $dpLines, [System.Text.Encoding]::ASCII)
+        $dpOut = & diskpart.exe /s $dpFile 2>&1
+        $dpCode = $LASTEXITCODE
+    }} finally {{
+        Remove-Item -LiteralPath $dpFile -Force -ErrorAction SilentlyContinue
+    }}
+    if ($dpCode -ne 0) {{
+        $dpText = ($dpOut | Out-String).Trim()
+        throw "Disk hazırlama (StorageWMI / diskpart) başarısız: $psErr | $dpText"
     }}
     Start-Sleep -Seconds 2
     Update-HostStorageCache -ErrorAction SilentlyContinue
 }}
-{part_cmd}
-Start-Sleep -Seconds 2
-Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel 'ALITV21' -Confirm:$false | Out-Null
 $dl = $null
-for ($i = 0; $i -lt 20; $i++) {{
+for ($i = 0; $i -lt 25; $i++) {{
     Start-Sleep -Seconds 1
-    $p = Get-Partition -DiskNumber {num} -PartitionNumber $part.PartitionNumber -ErrorAction SilentlyContinue
-    if ($p -and $p.DriveLetter -and [int]$p.DriveLetter -ne 0) {{
-        $cand = [string]$p.DriveLetter
-        $vol = Get-Volume -DriveLetter $cand -ErrorAction SilentlyContinue
-        if ($vol -and $vol.FileSystem -eq 'FAT32' -and (Test-Path "$($cand):\")) {{
-            $dl = $cand
-            break
+    $parts = @(Get-Partition -DiskNumber {num} -ErrorAction SilentlyContinue | Where-Object {{ $_.Type -ne 'Reserved' -and $_.Size -ge 1GB }})
+    $targetPart = $null
+    foreach ($candPart in $parts) {{
+        if ($candPart.DriveLetter -and [int]$candPart.DriveLetter -ne 0) {{
+            $c = [string]$candPart.DriveLetter
+            $v = Get-Volume -DriveLetter $c -ErrorAction SilentlyContinue
+            if ($v -and $v.FileSystem -eq 'FAT32' -and $v.FileSystemLabel -eq 'ALITV21') {{
+                $targetPart = $candPart
+                break
+            }}
         }}
-    }} else {{
-        Add-PartitionAccessPath -DiskNumber {num} -PartitionNumber $part.PartitionNumber -AssignDriveLetter -ErrorAction SilentlyContinue | Out-Null
+    }}
+    if (-not $targetPart) {{
+        foreach ($candPart in $parts) {{
+            if ($candPart.DriveLetter -and [int]$candPart.DriveLetter -ne 0) {{
+                $c = [string]$candPart.DriveLetter
+                $v = Get-Volume -DriveLetter $c -ErrorAction SilentlyContinue
+                if ($v -and $v.FileSystem -eq 'FAT32') {{
+                    $targetPart = $candPart
+                    break
+                }}
+            }}
+        }}
+    }}
+    if ($targetPart) {{
+        $cand = [string]$targetPart.DriveLetter
+        if ($cand -match '^[A-Za-z]$') {{
+            $vol = Get-Volume -DriveLetter $cand -ErrorAction SilentlyContinue
+            if ($vol -and $vol.FileSystem -eq 'FAT32' -and (Test-Path "$($cand):\")) {{
+                $dl = $cand
+                break
+            }}
+        }}
+    }} elseif ($parts.Count -gt 0) {{
+        $first = $parts[0]
+        if (-not $first.DriveLetter -or [int]$first.DriveLetter -eq 0) {{
+            Add-PartitionAccessPath -DiskNumber {num} -PartitionNumber $first.PartitionNumber -AssignDriveLetter -ErrorAction SilentlyContinue | Out-Null
+        }}
     }}
 }}
 if (-not $dl) {{ throw 'FAT32 bölümü (ALITV21) hazırlandı ancak sürücü harfi doğrulanamadı.' }}
 Write-Output $dl
 "#,
         num = disk_number,
-        part_cmd = partition_cmd
+        part_cmd = partition_cmd,
+        dp_create = diskpart_create
     )
 }
 
@@ -493,8 +558,14 @@ Write-Output $dl
             }
             let mut reader = File::open(src_file)
                 .map_err(|e| format!("Kaynak dosya açılamadı ({}): {}", rel_name, e))?;
-            let mut writer = File::create(dst_file)
-                .map_err(|e| format!("Hedef dosya oluşturulamadı ({}): {}", rel_name, e))?;
+            let mut writer = match File::create(dst_file) {
+                Ok(f) => f,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    File::create(dst_file)
+                        .map_err(|e| format!("Hedef dosya oluşturulamadı ({}): {}", rel_name, e))?
+                }
+            };
             let mut hasher = Sha256::new();
 
             loop {
@@ -876,7 +947,7 @@ if ($d) {{
             padded
         };
 
-        let mut written_now: u32 = 0;
+        let mut written_now: u32;
         let mut attempt = 0u32;
         loop {
             written_now = 0;
@@ -1068,7 +1139,12 @@ mod tests {
     fn test_prep_script_handles_raw_disk_and_diskpart_fallback() {
         let s8 = build_uefi_prep_script(1, true);
         assert!(s8.contains("PartitionStyle -ne 'RAW'"));
-        assert!(s8.contains("diskpart.exe"));
+        assert!(s8.contains("PartitionStyle -eq 'GPT'"));
+        assert!(s8.contains("diskpart.exe /s $dpFile"));
+        assert!(s8.contains("create partition primary size=8192"));
+        assert!(s8.contains("format fs=fat32 quick label=ALITV21"));
+        assert!(s8.contains("assign"));
+        assert!(s8.contains("Remove-Item -LiteralPath $dpFile"));
         assert!(s8.contains("Test-Path"));
         assert!(s8.contains("ALITV21"));
         assert!(s8.contains("-Size 8GB"));
@@ -1076,6 +1152,7 @@ mod tests {
         let s_max = build_uefi_prep_script(2, false);
         assert!(s_max.contains("-UseMaximumSize"));
         assert!(s_max.contains("select disk 2"));
+        assert!(s_max.contains("\"create partition primary\""));
     }
 
     #[test]

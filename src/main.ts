@@ -405,8 +405,8 @@ function renderGuideTab(): string {
     {
       num: 1,
       title: "En güncel AliTV ISO kalıbını seç veya indir",
-      desc: "Kurulum sekmesinde yerel AliTV-2.1.11-x86_64-UEFI.iso dosyası otomatik olarak bulunur. Dilerseniz GitHub'dan en güncel sürümü tek tıkla indirebilir ve SHA-256 bütünlüğünü doğrulayabilirsiniz.",
-      chips: ["AliTV-2.1.11-x86_64-UEFI.iso", "SHA-256 Doğrulama"],
+      desc: "Kurulum sekmesinde yerel AliTV-2.1.14-x86_64-UEFI.iso dosyası otomatik olarak bulunur. Dilerseniz GitHub'dan en güncel sürümü tek tıkla indirebilir ve SHA-256 bütünlüğünü doğrulayabilirsiniz.",
+      chips: ["AliTV-2.1.14-x86_64-UEFI.iso", "SHA-256 Doğrulama"],
     },
     {
       num: 2,
